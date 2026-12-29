@@ -9,6 +9,7 @@ import os
 import signal
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 from pyrogram import Client, raw
@@ -74,6 +75,35 @@ async def _start_health_server() -> asyncio.AbstractServer | None:
     server = await asyncio.start_server(_handle_client, "0.0.0.0", port)
     logger.info("Health server listening on 0.0.0.0:%d", port)
     return server
+
+
+async def _keepalive_loop(stop_event: asyncio.Event) -> None:
+    """Optionally ping a public health URL periodically to prevent idle sleep."""
+    url = os.environ.get("KEEPALIVE_URL", "").strip()
+    if not url:
+        return
+    try:
+        interval = max(60.0, float(os.environ.get("KEEPALIVE_INTERVAL_SECONDS", "1200")))
+    except ValueError:
+        interval = 1200.0
+    logger.info("Keep-alive enabled: pinging public health URL every %.0fs", interval)
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=interval)
+            return
+        except asyncio.TimeoutError:
+            pass
+
+        def _ping() -> int:
+            req = urllib.request.Request(url, headers={"User-Agent": "tg-forwarder-keepalive/1.0"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return int(resp.status)
+
+        try:
+            status = await asyncio.to_thread(_ping)
+            logger.info("Keep-alive ping -> HTTP %d", status)
+        except Exception as exc:
+            logger.warning("Keep-alive ping failed: %s: %s", type(exc).__name__, exc)
 
 
 def _seed_initial_routes(db: Database) -> None:
@@ -252,6 +282,7 @@ async def async_main() -> None:
     loop = asyncio.get_running_loop()
     stop_event = asyncio.Event()
     reconnect_event = asyncio.Event()
+    keepalive_task = asyncio.create_task(_keepalive_loop(stop_event), name="keepalive-loop")
 
     def _request_stop() -> None:
         stop_event.set()
@@ -328,6 +359,13 @@ async def async_main() -> None:
                 os.execv(sys.executable, [sys.executable, "-u", str(Path(__file__).resolve())])
     finally:
         logger.info("Shutting down...")
+        stop_event.set()
+        if not keepalive_task.done():
+            keepalive_task.cancel()
+            try:
+                await keepalive_task
+            except asyncio.CancelledError:
+                pass
         if health_server is not None:
             health_server.close()
             try:
