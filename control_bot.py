@@ -1,20 +1,20 @@
-"""Admin-only Telegram control bot with inline buttons and slash commands."""
+"""Admin-only Telegram control bot with native colored inline buttons and slash commands."""
 
 from __future__ import annotations
 
+import asyncio
 import html
+import json
 import logging
 import re
+import urllib.error
+import urllib.request
+from typing import Any
 
 from pyrogram import Client, filters
 from pyrogram.enums import ChatMemberStatus, ChatType, ParseMode
 from pyrogram.errors import RPCError
-from pyrogram.types import (
-    CallbackQuery,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    Message,
-)
+from pyrogram.types import CallbackQuery, Message
 
 from database import Database
 from forwarder import ForwarderService
@@ -24,6 +24,23 @@ logger = logging.getLogger(__name__)
 _PAGE_SIZE = 6
 _PRIVATE_LINK_RE = re.compile(r"(?:https?://)?t\.me/c/(\d+)(?:/\d+)?", re.IGNORECASE)
 _PUBLIC_LINK_RE = re.compile(r"(?:https?://)?t\.me/([A-Za-z0-9_]{4,})(?:/\d+)?", re.IGNORECASE)
+
+MarkupDict = dict[str, Any]
+
+
+def _btn(text: str, callback_data: str, style: str | None = None) -> dict[str, Any]:
+    """Build a Bot API InlineKeyboardButton dict with optional native color style.
+
+    Supported Telegram Bot API styles: "primary" (blue), "success" (green), "danger" (red).
+    """
+    item: dict[str, Any] = {"text": text, "callback_data": callback_data}
+    if style in ("primary", "success", "danger"):
+        item["style"] = style
+    return item
+
+
+def _kb(rows: list[list[dict[str, Any]]]) -> MarkupDict:
+    return {"inline_keyboard": rows}
 
 
 def _short_title(title: str, max_len: int = 28) -> str:
@@ -73,41 +90,114 @@ class ControlBot:
         db: Database,
         forwarder: ForwarderService,
         admin_ids: frozenset[int],
+        bot_token: str = "",
     ) -> None:
         self.bot_client = bot_client
         self.user_client = user_client
         self.db = db
         self.forwarder = forwarder
         self.admin_ids = admin_ids
+        self._bot_token = bot_token
         self._channel_cache: list[tuple[int, str]] = []
         self._group_cache: list[tuple[int, str]] = []
 
     def _is_admin(self, user_id: int | None) -> bool:
         return user_id is not None and user_id in self.admin_ids
 
+    # ------------------------------------------------------------------
+    # Direct Bot API sender (enables native colored inline buttons)
+    # ------------------------------------------------------------------
+    def _bot_api_call_sync(self, method: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        if not self._bot_token:
+            return None
+        url = f"https://api.telegram.org/bot{self._bot_token}/{method}"
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="ignore")
+            if "message is not modified" in err_body.lower():
+                return {"ok": True}
+            logger.warning("Bot API %s HTTP %d: %s", method, exc.code, err_body[:240])
+            return None
+        except Exception as exc:
+            # Never log URL (contains bot token).
+            logger.warning("Bot API %s failed: %s: %s", method, type(exc).__name__, exc)
+            return None
+
+    async def _send_html(
+        self, message: Message, text: str, markup: MarkupDict | None = None
+    ) -> None:
+        if self._bot_token and message.chat:
+            payload: dict[str, Any] = {
+                "chat_id": message.chat.id,
+                "text": text,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+                "reply_to_message_id": message.id,
+            }
+            if markup is not None:
+                payload["reply_markup"] = markup
+            result = await asyncio.to_thread(self._bot_api_call_sync, "sendMessage", payload)
+            if result and result.get("ok"):
+                return
+        await message.reply_text(
+            text, parse_mode=ParseMode.HTML, disable_web_page_preview=True
+        )
+
+    async def _edit_or_reply(
+        self, query: CallbackQuery, text: str, markup: MarkupDict | None
+    ) -> None:
+        if self._bot_token and query.message and query.message.chat:
+            payload: dict[str, Any] = {
+                "chat_id": query.message.chat.id,
+                "message_id": query.message.id,
+                "text": text,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            }
+            if markup is not None:
+                payload["reply_markup"] = markup
+            result = await asyncio.to_thread(self._bot_api_call_sync, "editMessageText", payload)
+            if result and result.get("ok"):
+                return
+        try:
+            await query.message.edit_text(
+                text,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+        except RPCError as exc:
+            if "MESSAGE_NOT_MODIFIED" not in str(exc):
+                logger.debug("edit_text failed: %s", exc)
+
+    # ------------------------------------------------------------------
+    # Handlers
+    # ------------------------------------------------------------------
     def register_handlers(self) -> None:
         admin_filter = filters.private & filters.user(list(self.admin_ids))
 
         @self.bot_client.on_message(admin_filter & filters.command(["start", "menu", "help"]))
         async def _cmd_menu(_c: Client, message: Message) -> None:
             text, markup = self._render_home()
-            await message.reply_text(
-                text, parse_mode=ParseMode.HTML, reply_markup=markup, disable_web_page_preview=True
-            )
+            await self._send_html(message, text, markup)
 
         @self.bot_client.on_message(admin_filter & filters.command("channels"))
         async def _cmd_channels(_c: Client, message: Message) -> None:
             text, markup = self._render_channels_list(0)
-            await message.reply_text(
-                text, parse_mode=ParseMode.HTML, reply_markup=markup, disable_web_page_preview=True
-            )
+            await self._send_html(message, text, markup)
 
         @self.bot_client.on_message(admin_filter & filters.command("groups"))
         async def _cmd_groups(_c: Client, message: Message) -> None:
             text, markup = self._render_groups_list(0)
-            await message.reply_text(
-                text, parse_mode=ParseMode.HTML, reply_markup=markup, disable_web_page_preview=True
-            )
+            await self._send_html(message, text, markup)
 
         @self.bot_client.on_message(admin_filter & filters.command("addchannel"))
         async def _cmd_addchannel(_c: Client, message: Message) -> None:
@@ -187,7 +277,10 @@ class ControlBot:
             try:
                 value = float(parts[1])
             except ValueError:
-                await message.reply_text("Please pass a valid number, e.g. <code>/delay 2</code>.", parse_mode=ParseMode.HTML)
+                await message.reply_text(
+                    "Please pass a valid number, e.g. <code>/delay 2</code>.",
+                    parse_mode=ParseMode.HTML,
+                )
                 return
             self.db.set_delay_seconds(value)
             await message.reply_text(
@@ -198,9 +291,7 @@ class ControlBot:
         @self.bot_client.on_message(admin_filter & filters.command("status"))
         async def _cmd_status(_c: Client, message: Message) -> None:
             text, markup = self._render_status()
-            await message.reply_text(
-                text, parse_mode=ParseMode.HTML, reply_markup=markup, disable_web_page_preview=True
-            )
+            await self._send_html(message, text, markup)
 
         @self.bot_client.on_message(admin_filter & filters.command("test"))
         async def _cmd_test(_c: Client, message: Message) -> None:
@@ -214,7 +305,10 @@ class ControlBot:
             try:
                 ch_id = int(parts[1])
             except ValueError:
-                await message.reply_text("Channel ID must be numeric (e.g. <code>-1001234567890</code>).", parse_mode=ParseMode.HTML)
+                await message.reply_text(
+                    "Channel ID must be numeric (e.g. <code>-1001234567890</code>).",
+                    parse_mode=ParseMode.HTML,
+                )
                 return
             report = await self._check_channel_access(ch_id)
             await message.reply_text(report, parse_mode=ParseMode.HTML)
@@ -279,12 +373,7 @@ class ControlBot:
         is_new = self.db.upsert_channel(chat.id, title)
         text, markup = self._render_channel_detail(chat.id)
         prefix = "Added source channel." if is_new else "Updated existing source channel."
-        await message.reply_text(
-            f"{prefix}\n\n{text}",
-            parse_mode=ParseMode.HTML,
-            reply_markup=markup,
-            disable_web_page_preview=True,
-        )
+        await self._send_html(message, f"{prefix}\n\n{text}", markup)
 
     async def _add_group_from_ref(self, message: Message, raw_ref: str) -> None:
         target = _parse_chat_ref(raw_ref)
@@ -355,36 +444,18 @@ class ControlBot:
             return
         title = origin.title or str(origin.id)
         if _is_channel_type(origin.type):
-            markup = InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton(
-                            "➕ Add as Source Channel",
-                            callback_data=f"c:add:{origin.id}",
-                        )
-                    ]
-                ]
-            )
-            await message.reply_text(
+            markup = _kb([[_btn("➕ Add as Source Channel", f"c:add:{origin.id}", style="success")]])
+            await self._send_html(
+                message,
                 f"Detected channel: <b>{_escape(title)}</b>\nID: <code>{origin.id}</code>",
-                parse_mode=ParseMode.HTML,
-                reply_markup=markup,
+                markup,
             )
         elif _is_group_type(origin.type):
-            markup = InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton(
-                            "➕ Add as Target Group",
-                            callback_data=f"g:add:{origin.id}",
-                        )
-                    ]
-                ]
-            )
-            await message.reply_text(
+            markup = _kb([[_btn("➕ Add as Target Group", f"g:add:{origin.id}", style="success")]])
+            await self._send_html(
+                message,
                 f"Detected group: <b>{_escape(title)}</b>\nID: <code>{origin.id}</code>",
-                parse_mode=ParseMode.HTML,
-                reply_markup=markup,
+                markup,
             )
 
     async def _check_channel_access(self, channel_id: int) -> str:
@@ -431,20 +502,6 @@ class ControlBot:
     # ------------------------------------------------------------------
     # Callback router
     # ------------------------------------------------------------------
-    async def _edit_or_reply(
-        self, query: CallbackQuery, text: str, markup: InlineKeyboardMarkup | None
-    ) -> None:
-        try:
-            await query.message.edit_text(
-                text,
-                parse_mode=ParseMode.HTML,
-                reply_markup=markup,
-                disable_web_page_preview=True,
-            )
-        except RPCError as exc:
-            if "MESSAGE_NOT_MODIFIED" not in str(exc):
-                logger.debug("edit_text failed: %s", exc)
-
     async def _handle_callback(self, query: CallbackQuery) -> None:
         data = query.data or ""
         parts = data.split(":")
@@ -544,9 +601,7 @@ class ControlBot:
                 ch_id = int(parts[2])
                 await query.answer("Checking access…")
                 report = await self._check_channel_access(ch_id)
-                markup = InlineKeyboardMarkup(
-                    [[InlineKeyboardButton("⬅️ Back to Channel", callback_data=f"c:v:{ch_id}")]]
-                )
+                markup = _kb([[_btn("⬅️ Back to Channel", f"c:v:{ch_id}", style="primary")]])
                 await self._edit_or_reply(query, report, markup)
                 return
 
@@ -556,11 +611,11 @@ class ControlBot:
                 if not ch:
                     await query.answer("Channel not found.", show_alert=True)
                     return
-                markup = InlineKeyboardMarkup(
+                markup = _kb(
                     [
                         [
-                            InlineKeyboardButton("🗑 Yes, Remove", callback_data=f"c:dy:{ch_id}"),
-                            InlineKeyboardButton("Cancel", callback_data=f"c:v:{ch_id}"),
+                            _btn("🗑 Yes, Remove", f"c:dy:{ch_id}", style="danger"),
+                            _btn("Cancel", f"c:v:{ch_id}", style="primary"),
                         ]
                     ]
                 )
@@ -604,11 +659,11 @@ class ControlBot:
                 if not gr:
                     await query.answer("Group not found.", show_alert=True)
                     return
-                markup = InlineKeyboardMarkup(
+                markup = _kb(
                     [
                         [
-                            InlineKeyboardButton("🗑 Yes, Remove", callback_data=f"g:dy:{gr_id}"),
-                            InlineKeyboardButton("Cancel", callback_data="m:gr:0"),
+                            _btn("🗑 Yes, Remove", f"g:dy:{gr_id}", style="danger"),
+                            _btn("Cancel", "m:gr:0", style="primary"),
                         ]
                     ]
                 )
@@ -670,9 +725,9 @@ class ControlBot:
             return str(chat_id)
 
     # ------------------------------------------------------------------
-    # Views / Keyboards
+    # Views / Keyboards (native Bot API colors)
     # ------------------------------------------------------------------
-    def _render_home(self) -> tuple[str, InlineKeyboardMarkup]:
+    def _render_home(self) -> tuple[str, MarkupDict]:
         paused = self.db.is_paused()
         stats = self.db.get_summary_stats()
         delay = self.db.get_delay_seconds()
@@ -687,30 +742,31 @@ class ControlBot:
             f"Copied: <b>{stats.total_sent}</b> · Failed: <b>{stats.total_failed}</b>\n\n"
             "<i>Tip: Forward any message from a channel or group to this bot to add it quickly.</i>"
         )
-        markup = InlineKeyboardMarkup(
+        markup = _kb(
             [
                 [
-                    InlineKeyboardButton("📢 Channels", callback_data="m:ch:0"),
-                    InlineKeyboardButton("👥 Groups", callback_data="m:gr:0"),
+                    _btn("📢 Channels", "m:ch:0", style="primary"),
+                    _btn("👥 Groups", "m:gr:0", style="primary"),
                 ],
                 [
-                    InlineKeyboardButton("➕ Scan My Channels", callback_data="m:sc:0:1"),
+                    _btn("➕ Scan My Channels", "m:sc:0:1", style="success"),
                 ],
                 [
-                    InlineKeyboardButton(
+                    _btn(
                         "▶️ Resume" if paused else "⏸ Pause",
-                        callback_data="m:p",
+                        "m:p",
+                        style="success" if paused else "danger",
                     ),
-                    InlineKeyboardButton("⏱ Delay", callback_data="m:dl"),
+                    _btn("⏱ Delay", "m:dl", style="primary"),
                 ],
                 [
-                    InlineKeyboardButton("📊 Stats & Status", callback_data="m:st"),
+                    _btn("📊 Stats & Status", "m:st", style="primary"),
                 ],
             ]
         )
         return text, markup
 
-    def _render_channels_list(self, page: int) -> tuple[str, InlineKeyboardMarkup]:
+    def _render_channels_list(self, page: int) -> tuple[str, MarkupDict]:
         channels = self.db.list_channels()
         if not channels:
             text = (
@@ -718,10 +774,10 @@ class ControlBot:
                 "No source channels added yet.\n"
                 "Tap <b>Scan My Channels</b> or run <code>/addchannel &lt;id&gt;</code>."
             )
-            markup = InlineKeyboardMarkup(
+            markup = _kb(
                 [
-                    [InlineKeyboardButton("➕ Scan My Channels", callback_data="m:sc:0:1")],
-                    [InlineKeyboardButton("⬅️ Menu", callback_data="m:home")],
+                    [_btn("➕ Scan My Channels", "m:sc:0:1", style="success")],
+                    [_btn("⬅️ Menu", "m:home")],
                 ]
             )
             return text, markup
@@ -730,30 +786,30 @@ class ControlBot:
         page = max(0, min(page, total_pages - 1))
         chunk = channels[page * _PAGE_SIZE : (page + 1) * _PAGE_SIZE]
 
-        rows: list[list[InlineKeyboardButton]] = []
+        rows: list[list[dict[str, Any]]] = []
         for ch in chunk:
             icon = "🟢" if ch.enabled else "⚪"
             label = f"{icon} {_short_title(ch.title, 24)} ({ch.route_count})"
-            rows.append([InlineKeyboardButton(label, callback_data=f"c:v:{ch.chat_id}")])
+            rows.append([_btn(label, f"c:v:{ch.chat_id}", style="success" if ch.enabled else None)])
 
-        nav: list[InlineKeyboardButton] = []
+        nav: list[dict[str, Any]] = []
         if page > 0:
-            nav.append(InlineKeyboardButton("◀ Prev", callback_data=f"m:ch:{page - 1}"))
+            nav.append(_btn("◀ Prev", f"m:ch:{page - 1}"))
         if page < total_pages - 1:
-            nav.append(InlineKeyboardButton("Next ▶", callback_data=f"m:ch:{page + 1}"))
+            nav.append(_btn("Next ▶", f"m:ch:{page + 1}"))
         if nav:
             rows.append(nav)
 
-        rows.append([InlineKeyboardButton("➕ Scan My Channels", callback_data="m:sc:0:1")])
-        rows.append([InlineKeyboardButton("⬅️ Menu", callback_data="m:home")])
+        rows.append([_btn("➕ Scan My Channels", "m:sc:0:1", style="success")])
+        rows.append([_btn("⬅️ Menu", "m:home")])
 
         text = (
             f"<b>Source Channels</b> ({len(channels)} total · page {page + 1}/{total_pages})\n"
             "Tap a channel to manage its target groups."
         )
-        return text, InlineKeyboardMarkup(rows)
+        return text, _kb(rows)
 
-    def _render_channel_detail(self, channel_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    def _render_channel_detail(self, channel_id: int) -> tuple[str, MarkupDict]:
         ch = self.db.get_channel(channel_id)
         if not ch:
             return self._render_channels_list(0)
@@ -777,59 +833,55 @@ class ControlBot:
         else:
             lines.append("None yet. Tap <b>Manage Groups</b> to link target groups.")
 
-        markup = InlineKeyboardMarkup(
+        markup = _kb(
             [
+                [_btn(f"👥 Manage Groups ({len(routes)})", f"c:l:{ch.chat_id}:0", style="primary")],
                 [
-                    InlineKeyboardButton(
-                        f"👥 Manage Groups ({len(routes)})",
-                        callback_data=f"c:l:{ch.chat_id}:0",
-                    )
-                ],
-                [
-                    InlineKeyboardButton(
+                    _btn(
                         "Disable" if ch.enabled else "Enable",
-                        callback_data=f"c:t:{ch.chat_id}",
+                        f"c:t:{ch.chat_id}",
+                        style="danger" if ch.enabled else "success",
                     ),
-                    InlineKeyboardButton("🩺 Check Access", callback_data=f"c:k:{ch.chat_id}"),
+                    _btn("🩺 Check Access", f"c:k:{ch.chat_id}", style="primary"),
                 ],
                 [
-                    InlineKeyboardButton("🗑 Remove", callback_data=f"c:d:{ch.chat_id}"),
-                    InlineKeyboardButton("⬅️ Channels", callback_data="m:ch:0"),
+                    _btn("🗑 Remove", f"c:d:{ch.chat_id}", style="danger"),
+                    _btn("⬅️ Channels", "m:ch:0"),
                 ],
             ]
         )
         return "\n".join(lines), markup
 
-    def _render_channel_groups(
-        self, channel_id: int, page: int
-    ) -> tuple[str, InlineKeyboardMarkup]:
+    def _render_channel_groups(self, channel_id: int, page: int) -> tuple[str, MarkupDict]:
         ch = self.db.get_channel(channel_id)
         if not ch:
             return self._render_channels_list(0)
 
         groups = self.db.list_groups()
         linked_ids = {r.group_id for r in self.db.list_routes_for_channel(channel_id)}
-        rows: list[list[InlineKeyboardButton]] = []
+        rows: list[list[dict[str, Any]]] = []
 
         if groups:
             total_pages = max(1, (len(groups) + _PAGE_SIZE - 1) // _PAGE_SIZE)
             page = max(0, min(page, total_pages - 1))
             chunk = groups[page * _PAGE_SIZE : (page + 1) * _PAGE_SIZE]
             for gr in chunk:
-                mark = "✅" if gr.chat_id in linked_ids else "⬜"
+                linked = gr.chat_id in linked_ids
+                mark = "✅" if linked else "⬜"
                 rows.append(
                     [
-                        InlineKeyboardButton(
+                        _btn(
                             f"{mark} {_short_title(gr.title, 28)}",
-                            callback_data=f"r:t:{channel_id}:{gr.chat_id}:{page}",
+                            f"r:t:{channel_id}:{gr.chat_id}:{page}",
+                            style="success" if linked else None,
                         )
                     ]
                 )
-            nav: list[InlineKeyboardButton] = []
+            nav: list[dict[str, Any]] = []
             if page > 0:
-                nav.append(InlineKeyboardButton("◀ Prev", callback_data=f"c:l:{channel_id}:{page - 1}"))
+                nav.append(_btn("◀ Prev", f"c:l:{channel_id}:{page - 1}"))
             if page < total_pages - 1:
-                nav.append(InlineKeyboardButton("Next ▶", callback_data=f"c:l:{channel_id}:{page + 1}"))
+                nav.append(_btn("Next ▶", f"c:l:{channel_id}:{page + 1}"))
             if nav:
                 rows.append(nav)
             header = (
@@ -842,13 +894,11 @@ class ControlBot:
                 "No groups saved yet. Tap <b>Scan Account Groups</b> below to pick directly from your Telegram account."
             )
 
-        rows.append(
-            [InlineKeyboardButton("🔍 Scan Account Groups", callback_data=f"m:sg:{channel_id}:0:1")]
-        )
-        rows.append([InlineKeyboardButton("⬅️ Back to Channel", callback_data=f"c:v:{channel_id}")])
-        return header, InlineKeyboardMarkup(rows)
+        rows.append([_btn("🔍 Scan Account Groups", f"m:sg:{channel_id}:0:1", style="primary")])
+        rows.append([_btn("⬅️ Back to Channel", f"c:v:{channel_id}")])
+        return header, _kb(rows)
 
-    def _render_groups_list(self, page: int) -> tuple[str, InlineKeyboardMarkup]:
+    def _render_groups_list(self, page: int) -> tuple[str, MarkupDict]:
         groups = self.db.list_groups()
         if not groups:
             text = (
@@ -856,46 +906,39 @@ class ControlBot:
                 "No groups saved yet.\n"
                 "Run <code>/addgroup &lt;id&gt;</code>, forward a group message here, or pick groups inside any channel's <b>Manage Groups</b> screen."
             )
-            return text, InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Menu", callback_data="m:home")]])
+            return text, _kb([[_btn("⬅️ Menu", "m:home")]])
 
         total_pages = max(1, (len(groups) + _PAGE_SIZE - 1) // _PAGE_SIZE)
         page = max(0, min(page, total_pages - 1))
         chunk = groups[page * _PAGE_SIZE : (page + 1) * _PAGE_SIZE]
 
         lines = [f"<b>Saved Target Groups</b> ({len(groups)} total · page {page + 1}/{total_pages})"]
-        rows: list[list[InlineKeyboardButton]] = []
+        rows: list[list[dict[str, Any]]] = []
         for gr in chunk:
             lines.append(
                 f"• <b>{_escape(gr.title)}</b> (<code>{gr.chat_id}</code>) — {gr.channel_count} ch"
             )
-            rows.append(
-                [
-                    InlineKeyboardButton(
-                        f"🗑 Remove {_short_title(gr.title, 22)}",
-                        callback_data=f"g:d:{gr.chat_id}",
-                    )
-                ]
-            )
+            rows.append([_btn(f"🗑 Remove {_short_title(gr.title, 22)}", f"g:d:{gr.chat_id}", style="danger")])
 
-        nav: list[InlineKeyboardButton] = []
+        nav: list[dict[str, Any]] = []
         if page > 0:
-            nav.append(InlineKeyboardButton("◀ Prev", callback_data=f"m:gr:{page - 1}"))
+            nav.append(_btn("◀ Prev", f"m:gr:{page - 1}"))
         if page < total_pages - 1:
-            nav.append(InlineKeyboardButton("Next ▶", callback_data=f"m:gr:{page + 1}"))
+            nav.append(_btn("Next ▶", f"m:gr:{page + 1}"))
         if nav:
             rows.append(nav)
-        rows.append([InlineKeyboardButton("⬅️ Menu", callback_data="m:home")])
-        return "\n".join(lines), InlineKeyboardMarkup(rows)
+        rows.append([_btn("⬅️ Menu", "m:home")])
+        return "\n".join(lines), _kb(rows)
 
-    def _render_scan_channels(self, page: int) -> tuple[str, InlineKeyboardMarkup]:
+    def _render_scan_channels(self, page: int) -> tuple[str, MarkupDict]:
         existing = {c.chat_id for c in self.db.list_channels()}
         items = self._channel_cache
         if not items:
             text = "No channels found on your user account."
-            markup = InlineKeyboardMarkup(
+            markup = _kb(
                 [
-                    [InlineKeyboardButton("🔄 Rescan", callback_data="m:sc:0:1")],
-                    [InlineKeyboardButton("⬅️ Menu", callback_data="m:home")],
+                    [_btn("🔄 Rescan", "m:sc:0:1", style="primary")],
+                    [_btn("⬅️ Menu", "m:home")],
                 ]
             )
             return text, markup
@@ -904,35 +947,29 @@ class ControlBot:
         page = max(0, min(page, total_pages - 1))
         chunk = items[page * _PAGE_SIZE : (page + 1) * _PAGE_SIZE]
 
-        rows: list[list[InlineKeyboardButton]] = []
+        rows: list[list[dict[str, Any]]] = []
         for cid, title in chunk:
-            prefix = "✅ " if cid in existing else "➕ "
-            rows.append(
-                [
-                    InlineKeyboardButton(
-                        f"{prefix}{_short_title(title, 28)}",
-                        callback_data=f"c:add:{cid}",
-                    )
-                ]
-            )
+            added = cid in existing
+            prefix = "✅ " if added else "➕ "
+            rows.append([_btn(f"{prefix}{_short_title(title, 28)}", f"c:add:{cid}", style="success" if added else None)])
 
-        nav: list[InlineKeyboardButton] = []
+        nav: list[dict[str, Any]] = []
         if page > 0:
-            nav.append(InlineKeyboardButton("◀ Prev", callback_data=f"m:sc:{page - 1}:0"))
+            nav.append(_btn("◀ Prev", f"m:sc:{page - 1}:0"))
         if page < total_pages - 1:
-            nav.append(InlineKeyboardButton("Next ▶", callback_data=f"m:sc:{page + 1}:0"))
+            nav.append(_btn("Next ▶", f"m:sc:{page + 1}:0"))
         if nav:
             rows.append(nav)
-        rows.append([InlineKeyboardButton("🔄 Rescan", callback_data="m:sc:0:1")])
-        rows.append([InlineKeyboardButton("⬅️ Channels", callback_data="m:ch:0")])
+        rows.append([_btn("🔄 Rescan", "m:sc:0:1", style="primary")])
+        rows.append([_btn("⬅️ Channels", "m:ch:0")])
 
         text = (
             f"<b>Pick a Source Channel</b> (page {page + 1}/{total_pages})\n"
             "Tap any channel from your user account to add/open it."
         )
-        return text, InlineKeyboardMarkup(rows)
+        return text, _kb(rows)
 
-    def _render_scan_groups(self, channel_id: int, page: int) -> tuple[str, InlineKeyboardMarkup]:
+    def _render_scan_groups(self, channel_id: int, page: int) -> tuple[str, MarkupDict]:
         ch = self.db.get_channel(channel_id)
         if not ch:
             return self._render_channels_list(0)
@@ -941,10 +978,10 @@ class ControlBot:
         items = self._group_cache
         if not items:
             text = "No groups found on your user account."
-            markup = InlineKeyboardMarkup(
+            markup = _kb(
                 [
-                    [InlineKeyboardButton("🔄 Rescan", callback_data=f"m:sg:{channel_id}:0:1")],
-                    [InlineKeyboardButton("⬅️ Back to Channel", callback_data=f"c:v:{channel_id}")],
+                    [_btn("🔄 Rescan", f"m:sg:{channel_id}:0:1", style="primary")],
+                    [_btn("⬅️ Back to Channel", f"c:v:{channel_id}")],
                 ]
             )
             return text, markup
@@ -953,46 +990,49 @@ class ControlBot:
         page = max(0, min(page, total_pages - 1))
         chunk = items[page * _PAGE_SIZE : (page + 1) * _PAGE_SIZE]
 
-        rows: list[list[InlineKeyboardButton]] = []
+        rows: list[list[dict[str, Any]]] = []
         for gid, title in chunk:
-            mark = "✅" if gid in linked else "⬜"
+            is_on = gid in linked
+            mark = "✅" if is_on else "⬜"
             rows.append(
                 [
-                    InlineKeyboardButton(
+                    _btn(
                         f"{mark} {_short_title(title, 28)}",
-                        callback_data=f"s:r:{channel_id}:{gid}:{page}",
+                        f"s:r:{channel_id}:{gid}:{page}",
+                        style="success" if is_on else None,
                     )
                 ]
             )
 
-        nav: list[InlineKeyboardButton] = []
+        nav: list[dict[str, Any]] = []
         if page > 0:
-            nav.append(InlineKeyboardButton("◀ Prev", callback_data=f"m:sg:{channel_id}:{page - 1}:0"))
+            nav.append(_btn("◀ Prev", f"m:sg:{channel_id}:{page - 1}:0"))
         if page < total_pages - 1:
-            nav.append(InlineKeyboardButton("Next ▶", callback_data=f"m:sg:{channel_id}:{page + 1}:0"))
+            nav.append(_btn("Next ▶", f"m:sg:{channel_id}:{page + 1}:0"))
         if nav:
             rows.append(nav)
-        rows.append([InlineKeyboardButton("🔄 Rescan", callback_data=f"m:sg:{channel_id}:0:1")])
-        rows.append([InlineKeyboardButton("⬅️ Done", callback_data=f"c:v:{channel_id}")])
+        rows.append([_btn("🔄 Rescan", f"m:sg:{channel_id}:0:1", style="primary")])
+        rows.append([_btn("⬅️ Done", f"c:v:{channel_id}", style="success")])
 
         text = (
             f"<b>Link Groups to {_escape(ch.title)}</b> (page {page + 1}/{total_pages})\n"
             "Tap any group from your user account to toggle linking."
         )
-        return text, InlineKeyboardMarkup(rows)
+        return text, _kb(rows)
 
-    def _render_delay_menu(self) -> tuple[str, InlineKeyboardMarkup]:
+    def _render_delay_menu(self) -> tuple[str, MarkupDict]:
         current = self.db.get_delay_seconds()
         options = [0.5, 1, 1.5, 2, 3, 5]
-        buttons: list[InlineKeyboardButton] = []
+        buttons: list[dict[str, Any]] = []
         for val in options:
-            label = f"• {val}s •" if abs(val - current) < 0.01 else f"{val}s"
-            buttons.append(InlineKeyboardButton(label, callback_data=f"dl:{val}"))
-        markup = InlineKeyboardMarkup(
+            active = abs(val - current) < 0.01
+            label = f"• {val}s •" if active else f"{val}s"
+            buttons.append(_btn(label, f"dl:{val}", style="success" if active else None))
+        markup = _kb(
             [
                 buttons[:3],
                 buttons[3:],
-                [InlineKeyboardButton("⬅️ Menu", callback_data="m:home")],
+                [_btn("⬅️ Menu", "m:home")],
             ]
         )
         text = (
@@ -1002,7 +1042,7 @@ class ControlBot:
         )
         return text, markup
 
-    def _render_status(self) -> tuple[str, InlineKeyboardMarkup]:
+    def _render_status(self) -> tuple[str, MarkupDict]:
         stats = self.db.get_summary_stats()
         paused = self.db.is_paused()
         delay = self.db.get_delay_seconds()
@@ -1028,11 +1068,11 @@ class ControlBot:
             if len(channels) > 15:
                 lines.append(f"…and {len(channels) - 15} more")
 
-        markup = InlineKeyboardMarkup(
+        markup = _kb(
             [
                 [
-                    InlineKeyboardButton("🔄 Refresh", callback_data="m:st"),
-                    InlineKeyboardButton("⬅️ Menu", callback_data="m:home"),
+                    _btn("🔄 Refresh", "m:st", style="primary"),
+                    _btn("⬅️ Menu", "m:home"),
                 ]
             ]
         )

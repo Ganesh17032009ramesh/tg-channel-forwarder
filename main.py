@@ -224,6 +224,7 @@ async def _run_session(
         db=db,
         forwarder=forwarder,
         admin_ids=config.admin_ids,
+        bot_token=config.bot_token,
     )
 
     forwarder.register_handlers()
