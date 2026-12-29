@@ -13,6 +13,7 @@ import urllib.request
 from pathlib import Path
 
 from pyrogram import Client, raw
+from pyrogram.errors import AuthKeyDuplicated, AuthKeyUnregistered, SessionRevoked
 
 from config import Config, load_config
 from control_bot import ControlBot
@@ -331,6 +332,17 @@ async def async_main() -> None:
             try:
                 needs_exec_restart = await _run_session(config, db, stop_event, reconnect_event)
             except asyncio.CancelledError:
+                break
+            except (AuthKeyDuplicated, AuthKeyUnregistered, SessionRevoked) as exc:
+                logger.critical(
+                    "Fatal Telegram session error (%s: %s). "
+                    "USER_STRING_SESSION has been invalidated — generate a new one "
+                    "with generate_session.py and update your environment variables. "
+                    "Stopping reconnect loop.",
+                    type(exc).__name__,
+                    exc,
+                )
+                await stop_event.wait()
                 break
             except Exception as exc:
                 logger.exception("Session crashed: %s", exc)
