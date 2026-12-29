@@ -1,0 +1,9 @@
+# Pyrofork is a maintained Pyrogram fork with Python 3.14 support.
+# It accepts standard Pyrogram StringSession strings and uses `import pyrogram`.
+pyrofork>=2.3.69
+
+# Optional performance speedup (requires a C compiler on Termux/Linux):
+# tgcrypto
+
+# Optional (config.py includes a built-in .env parser fallback):
+# python-dotenv>=1.0.0
